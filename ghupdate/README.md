@@ -34,6 +34,7 @@
    5. 更新全部（本体 + 资源 + MaaEnd）
    6. 更改安装目录 / 查看配置
    7. 查看用法 / 高级选项
+   8. 清理旧备份与缓存（释放磁盘）
    0. 退出
 ```
 
@@ -50,6 +51,9 @@ update-all.bat maa                    更新 MAA 程序本体
 update-all.bat maares                 更新 MAA 资源
 update-all.bat maaend                 更新 MaaEnd
 update-all.bat all                    本体 -> 资源 -> MaaEnd 依次更新
+update-all.bat clean                  清理旧备份与缓存（先列清单，确认后删除）
+update-all.bat clean --dry-run        只列清单，不删任何东西
+update-all.bat clean --keep 3         本次按「每类保留 3 份」清理
 update-all.bat maa --with-resource    本体 + 资源，一条命令执行完毕
 update-all.bat maa --prune --restart  更新 MAA，清理废弃文件并启动
 ```
@@ -62,7 +66,7 @@ update-all.bat maa --prune --restart  更新 MAA，清理废弃文件并启动
 双击 **`ghupdate-gui.bat`**，在同一窗口内查看全部状态：
 
 ```
- MAA / MaaEnd 更新器
+ MAA / MaaEnd 更新器                        [ 一键更新全部（2 项） ]
  镜像未启用（直连 GitHub）      配置：...\ghupdate\config.json
  ──────────────────────────────────────────────────────────────
   MAA                                              [已是最新]
@@ -85,6 +89,12 @@ update-all.bat maa --prune --restart  更新 MAA，清理废弃文件并启动
   设置…   查看配置   退出
 ```
 
+- **一键更新全部** —— 标题栏右侧的主按钮。按「MAA 本体 → MAA 资源 → MaaEnd」的
+  顺序串行执行，执行前一次性确认，结束后只弹一次汇总（每步 ✓/✗）。某一步失败时，
+  **同一安装目录**的后续步骤自动跳过（本体没更新成功，再改同目录的资源只会搅乱状态），
+  其他程序照常继续。按钮上会显示当前有几项可更新
+- **启动自动检查** —— 窗口打开约 0.8 秒后自动查一次版本（只查不下载），网络超时封顶
+  8 秒，**不弹任何对话框**，结论写在卡片徽章与窗口底部。可在「设置…」里关闭
 - **检查更新** —— 仅查询版本，不下载。MAA 卡片会**同时**查询程序与资源，状态徽章取
   两者综合结论（最常见的情形正是「程序已最新、资源已过期」）
 - **立即更新** —— 与命令行完全相同的流程（下载 → 校验 → 备份 → 覆盖 → 复核），执行
@@ -133,6 +143,14 @@ Python3*` → `%APPDATA%\uv\python\cpython-*` → `PATH`，对每个候选执行
 | `--no-verify` | 无官方摘要时仍继续（不建议） |
 | `--proxy URL` | 显式代理，例如 `http://127.0.0.1:7890` |
 | `--channel` | **仅 MAA**：`stable`（默认）/ `beta` / `alpha` |
+
+`clean` 子命令（清理 `_backup` / `_cache`，与更新脚本的参数互不通用）：
+
+| 选项 | 作用 |
+|---|---|
+| `--dry-run` | 只列清单，不删除任何东西 |
+| `--keep N` | 本次按「每类保留 N 份」清理（覆盖配置里的 `backup_keep` / `cache_keep`） |
+| `-y` | 不再交互确认 |
 
 ---
 
@@ -243,7 +261,13 @@ MAA 安装目录检查
   "network": { "proxy": "", "timeout": 30, "retries": 3 },
   "behavior": {
     "prune": false, "restart": false, "backup": true,
-    "verify": true, "keep_residue": false
+    "verify": true, "keep_residue": false,
+    // 更新成功后按「类」保留最近 N 份备份 / 下载缓存，其余删除。
+    // 类 = MAA 本体 / MAA 资源 / MaaEnd，每类至少保留 1 份（回滚要靠它，
+    // 填 0 也按 1 处理）。MaaEnd 单份备份约 400 MB，长期不清会堆到数 GB。
+    "auto_clean": true, "backup_keep": 1, "cache_keep": 1,
+    // 界面启动后自动查一次版本（只查不下载，超时 8 秒封顶）
+    "check_on_start": true
   },
   "ui": { "language": "zh-CN" }
 }
@@ -393,16 +417,17 @@ ghupdate\
 ├── core\                  纯逻辑模块（CLI 与 GUI 共用，不依赖界面）
 │   ├── config.py          配置加载·合并·来源追踪·保存
 │   ├── events.py          事件契约（Reporter）与终端实现
+│   ├── housekeep.py       备份 / 缓存的保留策略（按类保留 N 份，CLI 与 GUI 共用）
 │   ├── locate.py          安装目录解析（4 级优先级 + 规范化 + 校验 + 一层容错）
 │   └── mirror.py          镜像候选构造
 ├── gui\                   图形界面（Tkinter，零第三方依赖）
 │   ├── app.py             主窗口（单页卡片式）+ 线程与事件循环
 │   ├── reporter.py        队列桥接：将逻辑事件投递给主线程
-│   ├── settings.py        设置面板（镜像 / 目录 / 网络 / 行为）
+│   ├── settings.py        设置面板（镜像 / 目录 / 网络 / 行为 / 磁盘占用）
 │   └── theme.py           DPI、字体、配色
 ├── config.example.json    配置模板（config.json 不入库）
 ├── _cache\                下载缓存（*.part 支持断点续传；校验通过后成为 *.zip 可复用）
-├── _backup\               更新前备份（回滚用）
+├── _backup\               更新前备份（回滚用；默认每类只留最近 1 份）
 └── gui-error.log          界面崩溃日志（仅在出错时生成）
 ```
 
@@ -417,7 +442,9 @@ ghupdate\
 - 镜像**无法代理 `api.github.com`**（返回 403），因此「查版本 / 取摘要」走直连
   （实测 200 / 1.8 s），仅「下载文件」经镜像。
 - 磁盘占用：MAA 增量包约需 100 MB；MAA 全量包约需 600 MB；MaaEnd 全量包约需 900 MB
-  （含下载、解压与备份）。
+  （含下载、解压与备份）。`_backup` 与 `_cache` 会随更新次数累积，因此默认每次更新
+  成功后自动清理，每类只留最近 1 份；调大 `backup_keep` 可保留更多可回滚版本，代价是
+  占用成倍增长（MaaEnd 单份约 400 MB）。
 - 无法复刻 `MAA.Updater.exe` 的私有 update plan 协议（未公开），因此是「自行完成同样
   的动作」。官方更新器另具备「父进程退出后原子替换」的能力，本工具要求先手动关闭
   程序。
