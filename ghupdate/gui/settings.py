@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import os
+import queue
 import sys
+import threading
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _GH = os.path.dirname(_HERE)
@@ -21,6 +23,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from core import config as cfgmod
+from core import housekeep
 from gui import theme
 
 CHANNELS = ("stable", "beta", "alpha")
@@ -43,10 +46,25 @@ class SettingsDialog(tk.Toplevel):
         self._make_vars()
         self._build()
         self._load()
+        self._center_on_screen()
+        self._start_disk_scan()
 
         self.grab_set()
         self.focus_set()
         self.bind("<Escape>", lambda _e: self.destroy())
+
+    # -- 位置 ---------------------------------------------------------------
+
+    def _center_on_screen(self):
+        """对话框按需求尺寸居中。加了「磁盘占用」后变高，靠父窗口定位容易出屏。"""
+        self.update_idletasks()
+        w = self.winfo_reqwidth()
+        h = self.winfo_reqheight()
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - 30)
+        self.geometry("+%d+%d" % (x, y))
 
     # -- 变量 ---------------------------------------------------------------
 
@@ -68,6 +86,14 @@ class SettingsDialog(tk.Toplevel):
         self.var_prune = b(value=bool(g("behavior.prune", False)))
         self.var_residue = b(value=bool(g("behavior.keep_residue", False)))
         self.var_probe = b(value=bool(g("locate.parent_probe", True)))
+        # 新增：启动自动检查 / 自动清理 / 保留份数
+        self.var_check_start = b(value=bool(g("behavior.check_on_start", True)))
+        self.var_auto_clean = b(value=bool(g("behavior.auto_clean", True)))
+        self.var_keep_backup = tk.StringVar(value=str(g("behavior.backup_keep", 1) or 1))
+        self.var_keep_cache = tk.StringVar(value=str(g("behavior.cache_keep", 1) or 1))
+        #: 磁盘统计结果与后台线程通道（界面不做 IO，见 _start_disk_scan）
+        self._disk_q = None
+        self._disk_summary = None
 
     # -- 构建 ---------------------------------------------------------------
 
@@ -81,6 +107,7 @@ class SettingsDialog(tk.Toplevel):
         row = self._group_dirs(body, row)
         row = self._group_network(body, row)
         row = self._group_behavior(body, row)
+        row = self._group_disk(body, row)
 
         self.lbl_foot = ttk.Label(body, text="配置将写入：%s" % self.cfg.path,
                                   style="PageMuted.TLabel")
@@ -186,11 +213,124 @@ class SettingsDialog(tk.Toplevel):
             (1, 1, "按 filelist 清理废弃程序文件", self.var_prune),
             (2, 0, "保留 cache\\*.downloading 残骸", self.var_residue),
             (2, 1, "目录填错时，在直接子目录里找一层", self.var_probe),
+            (3, 0, "启动时自动检查更新（只查不下载）", self.var_check_start),
+            (3, 1, "更新成功后自动清理旧备份与缓存", self.var_auto_clean),
         )
         for r, c, text, var in items:
             ttk.Checkbutton(box, text=text, variable=var).grid(
                 row=r, column=c, sticky="w", pady=(0 if r == 0 else 3, 0), padx=(0, 20))
         return row + 1
+
+    def _group_disk(self, parent, row):
+        """备份 / 缓存的占用与清理。统计走后台线程，界面线程只读队列。"""
+        box = ttk.LabelFrame(parent, text=" 磁盘占用 ", padding=10)
+        box.grid(row=row, column=0, sticky="we", pady=(10, 0))
+        box.columnconfigure(5, weight=1)
+
+        self.lbl_disk = ttk.Label(box, text="统计中…", style="PageMuted.TLabel")
+        self.lbl_disk.grid(row=0, column=0, columnspan=6, sticky="w")
+
+        ttk.Label(box, text="备份保留").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Spinbox(box, from_=1, to=50, width=5,
+                    textvariable=self.var_keep_backup).grid(row=1, column=1, sticky="w", pady=(8, 0))
+        ttk.Label(box, text="份").grid(row=1, column=2, sticky="w", padx=(4, 18), pady=(8, 0))
+
+        ttk.Label(box, text="缓存保留").grid(row=1, column=3, sticky="w", pady=(8, 0))
+        ttk.Spinbox(box, from_=1, to=50, width=5,
+                    textvariable=self.var_keep_cache).grid(row=1, column=4, sticky="w", pady=(8, 0))
+        ttk.Label(box, text="份").grid(row=1, column=5, sticky="w", padx=(4, 0), pady=(8, 0))
+
+        self.btn_clean = ttk.Button(box, text="立即清理…", style="Tiny.TButton",
+                                    command=self._cleanup)
+        self.btn_clean.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(box, text="每个族至少保留最新 1 份 —— 回滚要靠它，填 0 也按 1 算。",
+                  style="PageMuted.TLabel").grid(row=2, column=2, columnspan=4, sticky="w",
+                                                 padx=(10, 0), pady=(8, 0))
+        return row + 1
+
+    # -- 磁盘占用 -----------------------------------------------------------
+
+    def _start_disk_scan(self):
+        """后台统计两个目录的体积，主线程轮询队列刷新标签。"""
+        self.lbl_disk.configure(text="统计中…")
+        self.btn_clean.configure(state="disabled")
+        self._disk_q = queue.Queue()
+        threading.Thread(target=self._disk_worker, args=(self._disk_q,),
+                         daemon=True).start()
+        self.after(80, self._poll_disk)
+
+    @staticmethod
+    def _disk_worker(q):
+        """工作线程 —— 只算体积，不碰任何 widget。"""
+        try:
+            q.put(("ok", housekeep.scan_summary(cfgmod.script_dir())))
+        except Exception as exc:  # noqa: BLE001
+            q.put(("err", "%s: %s" % (type(exc).__name__, exc)))
+
+    def _poll_disk(self, attempt=0):
+        if not self.winfo_exists():
+            return
+        try:
+            status, payload = self._disk_q.get_nowait()
+        except queue.Empty:
+            if attempt < 400:           # 最多等约 32 秒（机械盘 + 大目录）
+                self.after(80, lambda: self._poll_disk(attempt + 1))
+            else:
+                self.lbl_disk.configure(text="统计超时，可点「立即清理…」重试")
+                self.btn_clean.configure(state="normal")
+            return
+        if status != "ok":
+            self.lbl_disk.configure(text="统计失败：%s" % payload)
+            self.btn_clean.configure(state="normal")
+            return
+        self._disk_summary = payload
+        b_n, b_sz = payload["backup"]
+        c_n, c_sz = payload["cache"]
+        self.lbl_disk.configure(
+            text="备份 %d 份 / %s      缓存 %d 项 / %s      合计 %s"
+                 % (b_n, housekeep.human(b_sz), c_n, housekeep.human(c_sz),
+                    housekeep.human(b_sz + c_sz)))
+        self.btn_clean.configure(state="normal")
+
+    def _cleanup(self):
+        """列清单 -> 二次确认 -> 删除 -> 重新统计。删不掉只告警，不弹异常。"""
+        here = cfgmod.script_dir()
+        kb = max(1, self._int(self.var_keep_backup.get(), 1))
+        kc = max(1, self._int(self.var_keep_cache.get(), 1))
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            todo = housekeep.plan(here, keep_backup=kb, keep_cache=kc)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("清理", "统计失败：\n%s" % exc, parent=self)
+            return
+        finally:
+            self.configure(cursor="")
+        if todo.empty:
+            messagebox.showinfo("清理", "已经很干净了：每个族只剩最新的那一份。", parent=self)
+            return
+
+        body = "\n".join(housekeep.describe(todo, limit=12))
+        if not messagebox.askyesno(
+                "清理旧备份与缓存",
+                "%s\n\n删除后无法还原（备份只用于回滚最近一次更新）。\n继续吗？" % body,
+                parent=self):
+            return
+
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            done, failed, freed = housekeep.apply(todo.items)
+        finally:
+            self.configure(cursor="")
+        if failed:
+            messagebox.showwarning(
+                "清理", "已清理 %d 项，释放 %s。\n\n另有 %d 项没删掉（可能正被占用），稍后可再试。"
+                        % (done, housekeep.human(freed), failed), parent=self)
+        else:
+            messagebox.showinfo(
+                "清理", "已清理 %d 项，释放 %s。" % (done, housekeep.human(freed)), parent=self)
+        self._start_disk_scan()
 
     # -- 载入 / 保存 ---------------------------------------------------------
 
@@ -236,6 +376,10 @@ class SettingsDialog(tk.Toplevel):
         cfg.set("behavior.prune", bool(self.var_prune.get()), src)
         cfg.set("behavior.keep_residue", bool(self.var_residue.get()), src)
         cfg.set("locate.parent_probe", bool(self.var_probe.get()), src)
+        cfg.set("behavior.check_on_start", bool(self.var_check_start.get()), src)
+        cfg.set("behavior.auto_clean", bool(self.var_auto_clean.get()), src)
+        cfg.set("behavior.backup_keep", max(1, self._int(self.var_keep_backup.get(), 1)), src)
+        cfg.set("behavior.cache_keep", max(1, self._int(self.var_keep_cache.get(), 1)), src)
 
         try:
             cfg.save()
@@ -263,5 +407,9 @@ class SettingsDialog(tk.Toplevel):
         self.var_prune.set(bool(d["behavior"]["prune"]))
         self.var_residue.set(bool(d["behavior"]["keep_residue"]))
         self.var_probe.set(bool(d["locate"]["parent_probe"]))
+        self.var_check_start.set(bool(d["behavior"]["check_on_start"]))
+        self.var_auto_clean.set(bool(d["behavior"]["auto_clean"]))
+        self.var_keep_backup.set(str(d["behavior"]["backup_keep"]))
+        self.var_keep_cache.set(str(d["behavior"]["cache_keep"]))
         # 安装目录不在默认值里（默认是空），不动它，避免误清用户填好的路径
         self.lbl_foot.configure(text="已恢复为内置默认值（安装目录保持不变，尚未保存）")

@@ -52,6 +52,12 @@ LOG_TRIM_INTERVAL = 200
 #: 队列轮询间隔（毫秒）
 POLL_MS = 50
 
+#: 启动后多久开始自动检查（先让窗口画完，避免白屏）
+AUTO_CHECK_DELAY_MS = 800
+
+#: 自动检查的网络超时上限（秒）—— 失败也不该让界面禁用半分钟
+AUTO_CHECK_TIMEOUT = 8
+
 PROGRAMS = (
     ("maa", "MAA", "MAA.exe"),
     ("maaend", "MaaEnd", "MaaEnd.exe"),
@@ -60,8 +66,11 @@ PROGRAMS = (
 #: 哪些程序额外有「资源」这一层（资源就在 MAA 安装目录下的 resource\）
 RESOURCE_KINDS = ("maa",)
 
-#: 任务模式的界面用语
+#: 任务模式的界面用语（按钮 / 页脚用，带「开始」的语气）
 MODE_LABELS = {"check": "检查更新", "update": "开始更新", "resource": "更新资源"}
+
+#: 步骤名与结果汇总用（中性动词，避免出现「开始更新：完成」这种读法）
+MODE_VERBS = {"check": "检查更新", "update": "更新程序", "resource": "更新资源"}
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +331,7 @@ class App:
 
         self.queue = queue.Queue()
         self.busy = False
-        self.busy_kind = ""
+        self.busy_kinds = set()      # 正在跑的任务属于哪几个卡片
         self.cards = {}
         self._log_count = 0
         self._log_hidden = False
@@ -335,10 +344,13 @@ class App:
         self._build()
         self._refresh_header()
         self._initial_scan()
+        self._refresh_all_button()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.report_callback_exception = self._on_tk_error
         self._poll()
+        # 启动后自动查一次版本（只查不下载）。放在 after 里，让窗口先画出来。
+        self.root.after(AUTO_CHECK_DELAY_MS, self._auto_check)
 
     # -- 构建 ---------------------------------------------------------------
 
@@ -354,6 +366,11 @@ class App:
         ttk.Label(head, text=APP_TITLE, font=self.fonts.h1).grid(row=0, column=0, sticky="w")
         self.lbl_sub = ttk.Label(head, text="", style="PageMuted.TLabel")
         self.lbl_sub.grid(row=1, column=0, sticky="w", pady=(3, 0))
+
+        # 一键更新：主操作，放标题栏右侧，任何时候都能一眼看到
+        self.btn_all = ttk.Button(head, text="一键更新全部", style="Accent.TButton",
+                                  command=self.update_all)
+        self.btn_all.grid(row=0, column=1, rowspan=2, sticky="e", padx=(10, 0))
 
         # 卡片区
         cards = ttk.Frame(root, padding=(14, 6, 14, 4))
@@ -501,15 +518,13 @@ class App:
         # 更新器需要的参数在这里一次性取好，避免工作线程再去读 self.cfg
         argv = None
         if mode == "update":
-            argv = ["--install", install, "--no-save"]
-            if kind == "maa":
-                argv += ["--channel", self.channel]
+            argv = self._argv(kind, "update", install)
         elif mode == "resource":
-            argv = ["--install", install, "--no-save"]
-        ctx = {"proxy": self.proxy, "channel": self.channel, "timeout": self.timeout}
+            argv = self._argv(kind, "resource", install)
+        ctx = self._ctx()
 
         self.busy = True
-        self.busy_kind = kind
+        self.busy_kinds = {kind}
         self._set_buttons(False)
         self._sync_status(kind)
         card.set_note("正在进行…")
@@ -520,6 +535,19 @@ class App:
         events.set_reporter(rep)
         threading.Thread(target=self._work, args=(kind, mode, install, argv, ctx),
                          daemon=True).start()
+
+    # -- 参数 ---------------------------------------------------------------
+
+    def _ctx(self, timeout=None):
+        """工作线程用得到的网络参数快照。"""
+        return {"proxy": self.proxy, "channel": self.channel,
+                "timeout": int(timeout or self.timeout)}
+
+    def _argv(self, kind, mode, install):
+        argv = ["--install", install, "--no-save"]
+        if mode == "update" and kind == "maa":
+            argv += ["--channel", self.channel]
+        return argv
 
     def _work(self, kind, mode, install, argv, ctx):
         """工作线程入口 —— 只投队列，不碰 widget。"""
@@ -543,6 +571,206 @@ class App:
         finally:
             self.queue.put((kind, "done", mode, rc, err))
 
+    # -- 多步任务（一键更新 / 启动自动检查）----------------------------------
+
+    def _start_steps(self, steps, auto=False, ctx=None, title=""):
+        """顺序执行多步任务。steps 元素为 (kind, mode, install, argv)。
+
+        auto=True 表示「安静的检查」：不弹任何对话框，结论只写日志与页脚。
+        """
+        if self.busy:
+            messagebox.showinfo(APP_TITLE, "已有任务在进行，请等它结束。", parent=self.root)
+            return
+        self.busy = True
+        self.busy_kinds = {s[0] for s in steps}
+        self._set_buttons(False)
+        for kind, _mode, _install, _argv in steps:
+            card = self.cards.get(kind)
+            if card:
+                card.set_note("排队中…" if len(steps) > 1 else "正在进行…")
+        for kind in self.busy_kinds:
+            self._sync_status(kind)
+        self.progress_reset()
+        self.foot(title or "任务进行中…")
+
+        rep = gui_reporter.GuiReporter(self.queue, steps[0][0])
+        events.set_reporter(rep)
+        # 卡片名在工作线程里也要用（写日志），先取成纯字符串带进去 ——
+        # 工作线程不碰任何 widget，连属性读取也一并避开。
+        labels = {k: c.label for k, c in self.cards.items()}
+        threading.Thread(target=self._pipeline_worker,
+                         args=(steps, auto, ctx or self._ctx(), labels),
+                         daemon=True).start()
+
+    def _pipeline_worker(self, steps, auto, ctx, labels):
+        """工作线程：逐条跑 steps，事件全部走队列。
+
+        失败处理：某步失败后，**同一安装目录**的后续步骤跳过（本体没更新成功，
+        再去改同目录的资源只会把状态搅乱）；其他程序照常继续。
+        """
+        rep = events.get_reporter()
+        results = []
+        broken = set()
+        total = len(steps)
+
+        for idx, (kind, mode, install, argv) in enumerate(steps, 1):
+            label = labels.get(kind, kind)
+            verb = MODE_VERBS.get(mode, mode)
+            if install and install.lower() in broken:
+                self.queue.put((kind, "log", "[!] 跳过 %s %s（同一目录的上一步失败了）"
+                                % (label, verb)))
+                results.append((kind, mode, 0, "", True))
+                continue
+
+            rep.kind = kind
+            self.queue.put((kind, "stage", idx, total, "%s %s" % (label, verb)))
+            rc, err = 0, ""
+            try:
+                if mode == "check":
+                    self._check_here(kind, install, ctx)
+                elif mode == "resource":
+                    import update_maa_res
+                    rc = update_maa_res.main(argv) or 0
+                else:
+                    rc = _updater(kind).main(argv) or 0
+            except events.UpdateError as exc:
+                rc, err = exc.code, str(exc)
+            except events.UpdateCancelled:
+                rc, err = 0, ""
+            except Exception as exc:  # noqa: BLE001
+                rc, err = 1, "%s: %s" % (type(exc).__name__, exc)
+                rep.log(traceback.format_exc())
+
+            if rc and install:
+                broken.add(install.lower())
+            results.append((kind, mode, rc, err, False))
+
+        self.queue.put(("__pipeline__", "pipeline_done", results, auto))
+
+    def _pipeline_done(self, results, auto):
+        self.busy = False
+        self.busy_kinds = set()
+        self._set_buttons(True)
+
+        fails = []
+        for kind, mode, rc, err, skipped in results:
+            if skipped:
+                card = self.cards.get(kind)
+                # 该卡片已经挂着「失败」说明时不要覆盖 —— 失败原因比「跳过」重要
+                if card and card.bin_state != "failed":
+                    card.set_note("已跳过：同一安装目录的上一步失败")
+                continue
+            self._apply_step_result(kind, mode, rc, err)
+            if rc:
+                card = self.cards.get(kind)
+                fails.append((card.label if card else kind,
+                              MODE_VERBS.get(mode, mode), rc, err))
+        # 只重算徽章（「进行中」要落回真实状态）；提示行由 _apply_step_result 负责，
+        # 这里再刷一次会把「检查失败：…」之类的说明冲掉。
+        for kind in {r[0] for r in results}:
+            self._sync_status(kind)
+        self._refresh_all_button()
+
+        if auto:
+            # 自动检查：只给一句话结论，绝不弹窗打断用户
+            if fails:
+                self.foot("自动检查未完成（%d 项失败），详见日志" % len(fails))
+            else:
+                n = self._count_updates()
+                self.foot("自动检查完成：发现 %d 项可更新" % n if n else "自动检查完成：全部已是最新")
+            return
+
+        lines = []
+        for kind, mode, rc, err, skipped in results:
+            card = self.cards.get(kind)
+            label = card.label if card else kind
+            verb = MODE_VERBS.get(mode, mode)
+            if skipped:
+                lines.append("· %s %s：已跳过（同目录上一步失败）" % (label, verb))
+            elif rc == 0:
+                lines.append("√ %s %s：完成" % (label, verb))
+            else:
+                lines.append("× %s %s：失败（%s）" % (label, verb,
+                                                   err or "退出码 %d" % rc))
+        body = "\n".join(lines)
+
+        if fails:
+            self.foot("一键更新：%d 步未成功" % len(fails))
+            messagebox.showwarning(APP_TITLE,
+                                   "一键更新结束，部分步骤未成功：\n\n%s\n\n详见日志区。"
+                                   % body, parent=self.root)
+        else:
+            self.foot("一键更新完成，共 %d 步。" % len(results))
+            messagebox.showinfo(APP_TITLE,
+                                "一键更新完成：\n\n%s\n\n详见日志区。" % body,
+                                parent=self.root)
+
+    def update_all(self):
+        """一键更新全部：预检 -> 确认 -> 顺序执行。"""
+        if self.busy:
+            messagebox.showinfo(APP_TITLE, "已有任务在进行，请等它结束。", parent=self.root)
+            return
+
+        steps, missing, running = [], [], []
+        for kind, label, marker in PROGRAMS:
+            install = self.cfg.install_path(kind)
+            good, why = locate.validate(kind, install)
+            if not good:
+                missing.append("%s：%s" % (label, why))
+                continue
+            if C.process_running(marker):
+                running.append(label)
+                continue
+            steps.append((kind, "update", install, self._argv(kind, "update", install)))
+            if kind in RESOURCE_KINDS:
+                steps.append((kind, "resource", install, self._argv(kind, "resource", install)))
+
+        if running:
+            messagebox.showwarning(
+                APP_TITLE,
+                "%s 正在运行。\n\n运行时文件被占用，替换必然失败 —— 请先完全退出 %s 再试。"
+                % ("、".join(running), "、".join(running)),
+                parent=self.root)
+            return
+        if not steps:
+            messagebox.showwarning(
+                APP_TITLE,
+                "没有可更新的程序：\n\n%s\n\n请先在「设置…」里指定安装目录。"
+                % ("\n".join(missing) or "(未指定)"),
+                parent=self.root)
+            return
+
+        order = "\n".join(
+            "  %d. %s %s" % (i, self.cards[k].label, MODE_LABELS[m])
+            for i, (k, m, _i, _a) in enumerate(steps, 1))
+        backup = "更新前会备份" if self.cfg.get("behavior.backup", True) else "已关闭备份"
+        note = ""
+        if missing:
+            note = "\n\n已跳过（目录不可用）：\n  " + "\n  ".join(missing)
+        if not messagebox.askyesno(
+                APP_TITLE,
+                "将按以下顺序执行（%s）：\n\n%s%s\n\n开始吗？" % (backup, order, note),
+                parent=self.root):
+            return
+
+        self._start_steps(steps, auto=False, ctx=self._ctx(),
+                          title="一键更新：共 %d 步" % len(steps))
+
+    def _auto_check(self):
+        """启动后的静默检查：只比版本，不下载、不弹窗。"""
+        if self.busy or not self.cfg.get("behavior.check_on_start", True):
+            return
+        steps = []
+        for kind, _label, _marker in PROGRAMS:
+            install = self.cfg.install_path(kind)
+            good, _why = locate.validate(kind, install)
+            if good:
+                steps.append((kind, "check", install, None))
+        if not steps:
+            return
+        self._start_steps(steps, auto=True, ctx=self._ctx(timeout=AUTO_CHECK_TIMEOUT),
+                          title="正在自动检查更新…（可在设置里关闭）")
+
     def _check_here(self, kind, install, ctx):
         """轻量检查：只比版本，不下载、不写文件。
 
@@ -552,18 +780,19 @@ class App:
         """
         rep = events.get_reporter()
         proxy, channel = ctx["proxy"], ctx["channel"]
+        timeout = ctx.get("timeout") or self.timeout
         if kind == "maa":
             cur = C.norm_ver(C.pe_file_version(os.path.join(install, "MAA.exe")))
             rep.log("  当前 MAA.exe 版本：%s" % (cur or "(读不到)"))
             rep.log("[检查] 查询 MAA 最新版本（%s 频道）…" % channel)
-            latest, _detail = C.maa_latest(channel, proxy=proxy)
+            latest, _detail = C.maa_latest(channel, proxy=proxy, timeout=timeout)
             latest = C.norm_ver(latest)
         else:
             import update_maaend
             cur = C.norm_ver(update_maaend.read_interface_version(install))
             rep.log("  当前 interface.json 版本：%s" % (cur or "(读不到)"))
             rep.log("[检查] 查询 GitHub 最新 Release…")
-            rel = C.github_release("MaaEnd/MaaEnd", proxy=proxy)
+            rel = C.github_release("MaaEnd/MaaEnd", proxy=proxy, timeout=timeout)
             latest = C.norm_ver(rel.get("tag_name") or "")
         if not latest:
             rep.fail("没能取到最新版本号（网络或镜像问题，可看下方日志）")
@@ -634,6 +863,7 @@ class App:
                 card.bin_state = "latest" if same else "update"
                 self._sync_status(kind)
                 self._sync_note(kind)
+                self._refresh_all_button()
         elif ev == "resource_version":
             if card:
                 local, remote = item[2], item[3]
@@ -644,8 +874,11 @@ class App:
                     card.res_state = "unknown"
                 self._sync_status(kind)
                 self._sync_note(kind)
+                self._refresh_all_button()
         elif ev == "done":
             self._task_done(kind, item[2], item[3], item[4])
+        elif ev == "pipeline_done":
+            self._pipeline_done(item[2], item[3])
 
     def _ask_confirm(self, prompt, box, done_event):
         """主线程负责弹窗；工作线程在 confirm() 里等 done_event。"""
@@ -656,20 +889,20 @@ class App:
         box["value"] = bool(ans)
         done_event.set()
 
-    def _task_done(self, kind, mode, rc, err):
-        self.busy = False
-        self.busy_kind = ""
-        self._set_buttons(True)
-        card = self.cards.get(kind)
-        name = card.label if card else kind
+    def _apply_step_result(self, kind, mode, rc, err):
+        """把一步的结果落到卡片状态上（不弹窗、不改页脚）。
 
+        单任务与多步任务共用 —— 两边各写一份迟早会漂移。
+        """
+        card = self.cards.get(kind)
+        if not card:
+            return
         if rc == 0:
-            if card and mode in ("update", "resource"):
+            if mode in ("update", "resource"):
                 install = self.cfg.install_path(kind)
                 if mode == "resource":
                     card.set_resource(local=read_res_version(install), remote="")
                     card.res_state = "latest"
-                    done_text = "资源更新流程结束"
                 else:
                     cur = self.local_version(kind, install)
                     card.set_versions(cur=cur, latest=cur)
@@ -679,29 +912,46 @@ class App:
                         # 但那不等于「资源已是最新」，标成未检查更诚实。
                         card.set_resource(local=read_res_version(install), remote="")
                         card.res_state = "unknown"
-                    done_text = "更新流程结束"
+        else:
+            if mode == "check":
+                # 「查不到」不等于「程序坏了」：保持原徽章，只把原因写在提示行。
+                # 否则一次网络抖动就会在启动时挂个红色「失败」吓人。
+                card.set_note("检查失败：" + (err or ("退出码 %d" % rc)))
+                self._sync_status(kind)
+                return
+            if mode == "resource":
+                card.res_state = "failed"
+            else:
+                card.bin_state = "failed"
+            card.set_note("失败：" + (err or ("退出码 %d" % rc)))
+
+        # 收尾统一重算徽章与提示 —— 否则「检查」这类不改状态的模式会卡在「进行中」
+        self._sync_status(kind)
+        self._sync_note(kind)
+
+    def _task_done(self, kind, mode, rc, err):
+        self.busy = False
+        self.busy_kinds = set()
+        self._set_buttons(True)
+        card = self.cards.get(kind)
+        name = card.label if card else kind
+
+        self._apply_step_result(kind, mode, rc, err)
+        self._refresh_all_button()
+
+        if rc == 0:
+            if card and mode in ("update", "resource"):
+                done_text = "资源更新流程结束" if mode == "resource" else "更新流程结束"
                 self.foot("%s %s。" % (name, done_text))
                 messagebox.showinfo(APP_TITLE, "%s %s，结果请看日志区。" % (name, done_text),
                                     parent=self.root)
             else:
                 self.foot("%s 检查完成。" % name)
         else:
-            if card:
-                if mode == "resource":
-                    card.res_state = "failed"
-                else:
-                    card.bin_state = "failed"
             self.foot("%s 失败（退出码 %d）" % (name, rc))
             messagebox.showerror(APP_TITLE, "%s 执行失败：\n\n%s"
                                  % (name, err or ("退出码 %d，详情见日志" % rc)),
                                  parent=self.root)
-
-        # 收尾统一重算徽章与提示 —— 否则「检查」这类不改状态的模式会卡在「进行中」
-        if card:
-            if rc != 0:
-                card.set_note("失败：" + (err or ("退出码 %d" % rc)))
-            self._sync_status(kind)
-            self._sync_note(kind)
 
     # -- 进度 / 日志 ---------------------------------------------------------
 
@@ -768,6 +1018,7 @@ class App:
         self._refresh_header()
         for kind, _label, _marker in PROGRAMS:
             self._refresh_card(kind)
+        self._refresh_all_button()
         self.foot("设置已保存到 %s" % cfg.path)
 
     def show_config(self):
@@ -800,7 +1051,7 @@ class App:
         card = self.cards.get(kind)
         if not card:
             return
-        if self.busy and self.busy_kind == kind:
+        if self.busy and kind in self.busy_kinds:
             card.set_status("running")
             return
         states = [card.bin_state]
@@ -833,7 +1084,27 @@ class App:
                 parts.append("资源已是最新")
         card.set_note("，".join(parts))
 
+    def _count_updates(self):
+        """待更新的「项」数：程序本体算一项，MAA 资源单独算一项。"""
+        n = sum(1 for c in self.cards.values() if c.bin_state == "update")
+        n += sum(1 for c in self.cards.values()
+                 if c.has_resource and c.res_state == "update")
+        return n
+
+    def _refresh_all_button(self):
+        """把「可更新数量」挂在主按钮上，省得用户逐个卡片看。"""
+        n = self._count_updates()
+        try:
+            self.btn_all.configure(text="一键更新全部" + ("（%d 项）" % n if n else ""))
+        except Exception:  # noqa: BLE001
+            pass
+
     def _set_buttons(self, enabled):
+        state = "normal" if enabled else "disabled"
+        try:
+            self.btn_all.configure(state=state)
+        except Exception:  # noqa: BLE001
+            pass
         for card in self.cards.values():
             card.set_enabled(enabled)
 
