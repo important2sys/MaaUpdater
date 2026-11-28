@@ -354,6 +354,37 @@ def backup_size_estimate(rel_paths, install_dir):
     return total
 
 
+def cleanup_family(cfg, here):
+    """按配置清掉旧的备份与缓存。**收尾动作，绝不失败**。
+
+    每次更新都会在 _backup / _cache 各留一份，MaaEnd 单份 400 MB 上下，
+    跑十几次就是几个 GB。这里按族只保留最近 N 份（见 core/housekeep.py）。
+
+    任何异常都只 warn 后返回 —— 清理不能把一次成功的更新变成失败。
+    """
+    if not cfg.get("behavior.auto_clean", True):
+        return
+    try:
+        from core import housekeep
+    except Exception as exc:  # noqa: BLE001
+        warn("旧备份清理跳过（模块不可用：%s）" % exc)
+        return
+    try:
+        kb = cfg.get("behavior.backup_keep", 1)
+        kc = cfg.get("behavior.cache_keep", 1)
+        todo = housekeep.plan(here, keep_backup=kb, keep_cache=kc)
+        if todo.empty:
+            return
+        log("\n[清理] 旧的备份 / 缓存：%d 项，可释放 %s"
+            % (len(todo.items), human(todo.freed)))
+        done, failed, freed = housekeep.apply(todo.items)
+        ok("已清理 %d 项，实际释放 %s" % (done, human(freed)))
+        if failed:
+            warn("%d 项没删掉（可能正被占用），下次更新时会再试" % failed)
+    except Exception as exc:  # noqa: BLE001
+        warn("旧备份清理跳过：%s" % exc)
+
+
 # ----------------------------------------------------------------------------
 # 进程 / 版本 / 目录探测
 # ----------------------------------------------------------------------------

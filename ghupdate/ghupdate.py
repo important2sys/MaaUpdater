@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as C  # noqa: E402
 from core import config as cfgmod  # noqa: E402
 from core import events as _events  # noqa: E402
+from core import housekeep  # noqa: E402
 from core import locate  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +49,7 @@ USAGE = """
    update-all.bat maaend   [选项]          更新 MaaEnd
    update-all.bat all      [选项]          本体 -> 资源 -> MaaEnd 依次更新
    update-all.bat check                    三个都干跑
+   update-all.bat clean   [--dry-run]      清理旧的备份与缓存（默认保留最近 1 份）
 
  安装目录（手动指定，不做自动探测）：
    --install DIR      指定安装目录（含 MAA.exe / MaaEnd.exe 的文件夹）。
@@ -73,6 +75,12 @@ USAGE = """
    -y                 不再交互确认
    --no-backup        跳过备份（不建议）
    --proxy URL        显式使用代理，如 http://127.0.0.1:7890
+
+ 清理备份与缓存（每次更新都会留一份，MaaEnd 单份约 400 MB）：
+   update-all.bat clean --dry-run    只列清单，不删任何东西
+   update-all.bat clean              列清单 -> 确认 -> 删除
+   update-all.bat clean --keep 3     这次按「每族保留 3 份」清理
+   更新成功后也会按配置自动清理（behavior.auto_clean / backup_keep / cache_keep）
 
  回滚：每次更新前的备份在 _backup\\<程序>-<时间戳>\\ ，
        整个目录内容复制回安装目录即可。
@@ -127,6 +135,7 @@ def render_menu(cfg):
    5. 更新全部（本体 + 资源 + MaaEnd）
    6. 更改安装目录 / 查看配置
    7. 查看用法 / 高级选项
+   8. 清理旧备份与缓存（释放磁盘）
    0. 退出
 """ % (mirror_text(cfg),
        short_dir(cfg.install_path("maa")),
@@ -203,7 +212,7 @@ def menu():
     while True:
         C.log(render_menu(cfgmod.load()))
         try:
-            ch = input("请选择 [0-7]: ").strip()
+            ch = input("请选择 [0-8]: ").strip()
         except (EOFError, KeyboardInterrupt):
             C.log("")
             return 0
@@ -234,6 +243,10 @@ def menu():
             input("按回车返回菜单…")
         elif ch == "7":
             C.log(USAGE)
+            input("按回车返回菜单…")
+        elif ch == "8":
+            run_clean([])
+            C.log("")
             input("按回车返回菜单…")
         else:
             C.log("  无效输入，请重新选择。")
@@ -275,6 +288,55 @@ def check_all():
     return rc
 
 
+def run_clean(argv):
+    """清理旧的备份与缓存。默认先列清单再确认；--dry-run 只看不动。"""
+    keep = None
+    dry = False
+    yes = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--dry-run", "-n"):
+            dry = True
+        elif a in ("-y", "--yes"):
+            yes = True
+        elif a == "--keep":
+            i += 1
+            keep = argv[i] if i < len(argv) else None
+        elif a.startswith("--keep="):
+            keep = a.split("=", 1)[1]
+        else:
+            C.log("[!] 忽略未知参数：%s" % a)
+        i += 1
+
+    cfg = cfgmod.load()
+    kb = keep if keep is not None else cfg.get("behavior.backup_keep", 1)
+    kc = keep if keep is not None else cfg.get("behavior.cache_keep", 1)
+
+    C.log("")
+    C.log("扫描 %s …" % HERE)
+    todo = housekeep.plan(HERE, keep_backup=kb, keep_cache=kc)
+    for line in housekeep.describe(todo):
+        C.log(line)
+    if todo.empty:
+        return 0
+    if dry:
+        C.log("")
+        C.log("（--dry-run：没有删除任何东西）")
+        return 0
+    if not (yes or C.confirm("\n确认删除以上 %d 项？" % len(todo.items))):
+        C.log("已取消，未删除任何东西。")
+        return 0
+
+    done, failed, freed = housekeep.apply(todo.items)
+    C.log("")
+    C.ok("已清理 %d 项，释放 %s" % (done, housekeep.human(freed)))
+    if failed:
+        C.warn("%d 项没删掉（可能正被占用），稍后可再试" % failed)
+        return 1
+    return 0
+
+
 def dispatch(args):
     t = args[0].lower()
     rest = args[1:]
@@ -284,6 +346,8 @@ def dispatch(args):
         return run_targets(list(ALL_KEYS), rest)
     if t == "check":
         return check_all()
+    if t in ("clean", "清理"):
+        return run_clean(rest)
     if t in ("help", "-h", "--help", "/?"):
         C.log(USAGE)
         return 0

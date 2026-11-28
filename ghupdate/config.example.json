@@ -28,7 +28,11 @@
     "restart": false,
     "backup": true,
     "verify": true,
-    "keep_residue": false
+    "keep_residue": false,
+    "auto_clean": true,
+    "backup_keep": 1,
+    "cache_keep": 1,
+    "check_on_start": true
   },
   "ui": {
     "language": "zh-CN"

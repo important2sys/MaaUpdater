@@ -351,6 +351,9 @@ def main(argv=None):
     else:
         C.warn("写入已完成，但 version.json 读回为 %s（目标 %s），请手动确认"
                % (new_ver or "?", remote))
+
+    # 收尾：按保留份数清掉旧的备份/缓存（失败只告警，不影响本次结果）
+    C.cleanup_family(cfg, here)
     return 0
 
 

@@ -63,6 +63,13 @@ DEFAULTS = {
         "backup": True,
         "verify": True,
         "keep_residue": False,
+        # 更新成功后按族保留最近 N 份备份/缓存，其余删掉（core/housekeep.py）。
+        # 每个族至少保留 1 份：回滚要靠最新那一份，配 0 也按 1 处理。
+        "auto_clean": True,
+        "backup_keep": 1,
+        "cache_keep": 1,
+        # 打开界面后自动查一次版本（只查不下载），可在设置里关掉
+        "check_on_start": True,
     },
     "ui": {"language": "zh-CN"},
 }

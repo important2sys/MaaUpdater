@@ -216,6 +216,9 @@ def main(argv=None):
         exe = os.path.join(install, MARKER)
         C.log("启动 %s …" % exe)
         os.startfile(exe)  # noqa: S606
+
+    # 收尾：按保留份数清掉旧的备份/缓存（失败只告警，不影响本次结果）
+    C.cleanup_family(cfg, here)
     return 0
 
 
